@@ -7,7 +7,7 @@ from ast import literal_eval
 from collections import defaultdict
 from dateutil.relativedelta import relativedelta
 
-from odoo import api, fields, models, _
+from odoo import api, fields, models, tools, _
 from odoo.exceptions import UserError
 from odoo.osv import expression
 from odoo.tools.misc import ustr
@@ -162,6 +162,13 @@ class ResUsers(models.Model):
             raise Exception(_('Reset password: invalid username or email'))
         return users.action_reset_password()
 
+    def _has_outgoing_mail_server(self):
+        """Return True if an outgoing mail server is configured in DB or config."""
+        if self.env['ir.mail_server'].sudo().search([], limit=1):
+            return True
+        smtp_server = tools.config.get('smtp_server')
+        return bool(smtp_server and smtp_server not in ('localhost', 'smtp'))
+
     def action_reset_password(self):
         """ create signup token for each user, and send their signup url by email """
         # prepare reset password signup
@@ -171,6 +178,13 @@ class ResUsers(models.Model):
         expiration = False if create_mode else now(days=+1)
 
         self.mapped('partner_id').signup_prepare(signup_type="reset", expiration=expiration)
+
+        if create_mode and not self._has_outgoing_mail_server():
+            _logger.warning(
+                "Skipping invitation email for user(s) %s: no outgoing mail server configured.",
+                self.mapped('login'),
+            )
+            return
 
         # send email to users with their signup url
         template = False
@@ -195,10 +209,20 @@ class ResUsers(models.Model):
         for user in self:
             if not user.email:
                 raise UserError(_("Cannot send email: user %s has no email address.") % user.name)
-            with self.env.cr.savepoint():
-                force_send = not(self.env.context.get('import_file', False))
-                template.with_context(lang=user.lang).send_mail(user.id, force_send=force_send, raise_exception=True)
-            _logger.info("Password reset email sent for user <%s> to <%s>", user.login, user.email)
+            try:
+                with self.env.cr.savepoint():
+                    force_send = not(self.env.context.get('import_file', False))
+                    template.with_context(lang=user.lang).send_mail(user.id, force_send=force_send, raise_exception=True)
+                _logger.info("Password reset email sent for user <%s> to <%s>", user.login, user.email)
+            except MailDeliveryException as exc:
+                if create_mode:
+                    _logger.warning(
+                        "Could not send invitation email for user <%s>: %s",
+                        user.login, exc,
+                    )
+                    user.partner_id.with_context(create_user=True).signup_cancel()
+                else:
+                    raise
 
     def send_unregistered_user_reminder(self, after_days=5):
         datetime_min = fields.Datetime.today() - relativedelta(days=after_days)
@@ -235,6 +259,12 @@ class ResUsers(models.Model):
         # overridden to automatically invite user to sign up
         user = super(ResUsers, self).create(values)
         if user.email and not self.env.context.get('no_reset_password'):
+            if not self._has_outgoing_mail_server():
+                _logger.warning(
+                    "Skipping signup email for user <%s>: no outgoing mail server configured.",
+                    user.login,
+                )
+                return user
             try:
                 user.with_context(create_user=True).action_reset_password()
             except MailDeliveryException:
